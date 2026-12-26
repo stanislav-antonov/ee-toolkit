@@ -33,11 +33,14 @@ class Designer:
         
 
         # ---- Frequency setting resistor ----
-        self.R_FRS = 15000000 / self.FREQ_NOM
+        self.R_FRS_E = 15e9 / self.FREQ_NOM # datasheet: R(kΩ) = 15000 / f(kHz)
+        self.R_FRS = 60.4e3
 
         # ---- Blanking interval setting resistor ----
         self.BI = 2 # 2% 
-        self.R_BLNK= (self.BI/self.FREQ_NOM) * 10e4
+        self.T_BLNK = (self.BI / 100) / self.FREQ_NOM
+        self.R_BLNK_E = self.T_BLNK * 1e12 # datasheet: R(kΩ) = t(ns)
+        self.R_BLNK = 80.6e3
 
 
         self.j = 1j
@@ -98,8 +101,9 @@ class Designer:
         #
 
         # ---- Current sense resistor ----
-        self.R_CS_MIN = 0.55 / self.I_PRIMARY_PEAK
-        self.R_CS = 1.24 
+        self.V_CS_LIM_MIN = 0.5 # datasheet VCSMAX minimum
+        self.R_CS_MAX = self.V_CS_LIM_MIN / self.I_PRIMARY_PEAK
+        self.R_CS = 1.0
 
         # ---- Snubber ----
         self.C_WDG = 200e-12 
@@ -127,7 +131,7 @@ class Designer:
 
         # ---- Secondary currents -----
         self.I_SEC_STEP = self.I_OUT_MAX / (1 - self.D_MAX_ACTUAL)
-        self.DELTA_I_L_SECONDARY = 2 * ((self.N_PS * self.I_PRIMARY_PEAK) - self.I_SEC_STEP) / self.FREQ_NOM
+        self.DELTA_I_L_SECONDARY = 2 * ((self.N_PS * self.I_PRIMARY_PEAK) - self.I_SEC_STEP)
         self.I_SECONDARY_PEAK = self.N_PS * self.I_PRIMARY_PEAK
 
         # ---- Output filter ----
@@ -136,7 +140,7 @@ class Designer:
         self.C_OUT2_ESR = 2e-3
         self.DELTA_V_C_OUT2 = (((self.I_SEC_STEP - self.I_OUT_MAX) * (1 - self.D_MAX_ACTUAL)) / (self.FREQ_NOM * self.C_OUT2)) + (self.I_SEC_STEP - self.I_OUT_MAX) * self.C_OUT2_ESR
         self.C_OUT1 = 47e-6
-        self.C_OUT1_ESR = 1.25e-3
+        self.C_OUT1_ESR = 1.25
 
         #
         # ==== Feedback loop ====
@@ -202,19 +206,23 @@ class Designer:
         # ---- Compensate opto-isolator or inner loop ----
         self.G_MO = 0.75 # initial estimate at F0
         self.C_CTL_E = self.C_ctl(self.w0, self.G_MO)
-        self.C_CTL = 6.8e-9
+        self.C_CTL = 15e-9
 
         # ---- Inner loop control zero resistor ----
         self.R_ZCTL_E = self.R_CTL / 10
-        self.R_ZCTL = 174
+        self.R_ZCTL = 348 # raised from R_CTL / 10 for phase margin
 
         # ----- Outer loop compensation ----
-        self.G_MO = np.abs(self.gmo(self.w0))
-        self.R_IZ = self.R_FBU * ((1 / self.G_MO) - 1)
+        self.compensate()
 
+    def compensate(self):
+        self.G_MO = np.abs(self.gmo(self.w0))
+        if self.G_MO >= 1:
+            raise ValueError(f"G_MO at F0 is {self.G_MO:.2f}, must be below 1")
+        self.R_IZ = self.R_FBU * ((1 / self.G_MO) - 1)
         self.C_IZ = 5 / (2 * np.pi * self.R_IZ * self.F0)
         self.C_IP = 1 / (20 * np.pi * self.R_IZ * self.F0)
-    
+
     def fmt(self, v, unit=""):
         v_abs = abs(v)
 
@@ -238,13 +246,12 @@ class Designer:
     def C_ctl(self, w, gmo_target=0.75):
         x = (self.R_CTL / self.R_OB) * (self.CTR_2mA / self.K_CTL) * (abs(self.mpf(w)) / gmo_target)
         
-        if x >= 1:
+        if x <= 1:
             raise ValueError(
-                f"No valid solution: loop gain too high at F0 → x = {x:.2f} ≥ 1\n"
-                f"→ Reduce crossover frequency or loop gain"
+                f"C_CTL not needed: G_MO at F0 is already below target (x = {x:.2f})"
             )
 
-        value = np.sqrt(1 - x**2) / ( w * self.R_CTL)
+        value = np.sqrt(x**2 - 1) / (w * self.R_CTL)
         
         if value > 47e-9:
             raise ValueError(f"Rctl capacitor value {self.fmt(value, 'F')} is too high")
@@ -300,25 +307,26 @@ class Designer:
     def stability_check(self):
         target_phase_margin = 50
 
-        while True:
+        for _ in range(50):
             fb = self.fb(self.w0)
 
             phase_margin = np.angle(fb, deg=True)
             gain_db = 20 * np.log10(abs(fb))
 
             print(f"Phase margin: {phase_margin:.2f}°")
-            print(f"Gain margin: {gain_db:.2f} dB")
+            print(f"Loop gain at F0: {gain_db:.2f} dB")
             
             if phase_margin >= target_phase_margin:
-                break
+                return
             
             self.R_ZCTL *= 1.05
             print(f"→ Increasing R_ZCTL to {self.fmt(self.R_ZCTL, 'Ω')}")
-            self.G_MO = np.abs(self.gmo(self.w0))
+            self.compensate()
             print(f"→ New G_MO at F0: {self.G_MO:.2f}")
-            self.R_IZ = self.R_FBU * (1 / (self.G_MO) - 1)
             print(f"→ New R_IZ: {self.fmt(self.R_IZ, 'Ω')}")
-            
+
+        raise ValueError(f"Phase margin below {target_phase_margin}° after 50 steps")
+
     def pretty(self):
         print("\n=== DESIGN SUMMARY ===\n")
 
@@ -342,10 +350,16 @@ class Designer:
         print(f"Ipk primary    : {self.fmt(self.I_PRIMARY_PEAK, 'A')}")
 
         print("\n---- Primary Side ----")
-        print(f"Rcs(est.)      : {self.fmt(self.R_CS_MIN, 'Ω')}")
+        print(f"Rcs(max)       : {self.fmt(self.R_CS_MAX, 'Ω')}")
         print(f"Rcs            : {self.fmt(self.R_CS, 'Ω')}")
         print(f"Fswitch        : {self.fmt(self.FREQ_NOM, 'Hz')}")
         print(f"Duty max       : {self.D_MAX_ACTUAL*100:.1f} %")
+
+        print("\n---- Timing ----")
+        print(f"R_FRS(est.)    : {self.fmt(self.R_FRS_E, 'Ω')}")
+        print(f"R_FRS          : {self.fmt(self.R_FRS, 'Ω')}")
+        print(f"R_BLNK(est.)   : {self.fmt(self.R_BLNK_E, 'Ω')}")
+        print(f"R_BLNK         : {self.fmt(self.R_BLNK, 'Ω')}")
 
         print("\n---- Snubber ----")
         print(f"Csn(est.)      : {self.fmt(self.C_SN_MIN, 'F')}")
