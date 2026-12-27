@@ -9,7 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ee.divider import evaluate, feedback_vout
 from ee.mc import between, run, tol
-from examples.poe_loop_tolerance import FITTED, analyse, loop_margins
+from examples.board_3v3_3w import board
+from examples.poe_loop_tolerance import analyse
 from TPS23753_designer import DesignInputs, Designer
 
 
@@ -87,20 +88,16 @@ class TestRun(unittest.TestCase):
 
 
 class TestPoeExample(unittest.TestCase):
-    def test_part_changes_match_a_full_redesign(self):
-        nominal = Designer()
-        parts = dict(FITTED, R_CS=1.05, L_P=280e-6, CTR_2mA=0.95)
-        rebuilt = Designer(DesignInputs(R_CS=1.05, L_P=280e-6, CTR_2mA=0.95))
-        for name in ("K_MPS", "RHPZ"):
-            expected = dict(K_MPS=nominal.K_MPS / 1.05, RHPZ=nominal.RHPZ * 310 / 280)[name]
-            self.assertAlmostEqual(getattr(rebuilt, name) / expected, 1, places=9)
-        self.assertEqual(loop_margins(nominal, **parts), loop_margins(rebuilt, **parts))
+    def test_no_board_is_below_the_minimum(self):
+        d = Designer(DesignInputs(5, 7))
+        for v_in in d.input_limits():
+            result = analyse(d, v_in, trials=500)
+            self.assertEqual(result.below("phase margin", d.PM_MIN), 0)
+            self.assertLess(result.percentile("phase margin", 1), d.phase_margin(v_in))
 
-    def test_spread_brackets_the_nominal_result(self):
-        fitted, result = analyse(21.6, trials=300)
-        self.assertLess(result.percentile("phase margin", 1), fitted["phase margin"])
-        self.assertGreater(result.percentile("phase margin", 99), fitted["phase margin"])
-        self.assertEqual(result.sensitivity("phase margin")[0][0], "CTR_2mA")
+    def test_part_changes_match_a_new_design(self):
+        parts = dict(R_CS=1.05, L_P=280e-6, CTR=0.95, C_OUT2=80e-6)
+        self.assertEqual(board().margins(57, **parts), board(**parts).margins(57))
 
 
 if __name__ == "__main__":

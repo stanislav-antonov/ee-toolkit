@@ -13,7 +13,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ee import divider, eseries, loop, rc
 from ee.__main__ import main
 from ee.units import fmt, parse
-from TPS23753_designer import DesignInputs, Designer
 
 
 class TestUnits(unittest.TestCase):
@@ -135,14 +134,6 @@ class TestLoop(unittest.TestCase):
 
     def test_no_crossing(self):
         self.assertEqual(loop.margins(lambda w: 0.5), (None, None, None, None))
-
-    def test_poe_design(self):
-        # Checked separately for R_ZCTL = 348 ohm, so pinned to that value
-        d = Designer(DesignInputs(R_ZCTL=348))
-        m = loop.margins(lambda w: -d.fb(w))
-        self.assertAlmostEqual(m.crossover, 5479, delta=5)
-        self.assertAlmostEqual(m.phase_margin, 50.2, delta=0.1)
-        self.assertAlmostEqual(m.gain_margin, 22.7, delta=0.1)
 
 
 class TestCommandLine(unittest.TestCase):

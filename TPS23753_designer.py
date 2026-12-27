@@ -1,496 +1,561 @@
-# https://www.ti.com/lit/an/slva305c/slva305c.pdf?ts=1777622956261
+"""Flyback converter designer for the TI TPS23753 PoE controller.
 
-from dataclasses import dataclass
+Give the requirements; every part is calculated and rounded to a preferred
+value. Fix any part you already have, and the rest is worked out around it:
+
+    python3 TPS23753_designer.py --vout 5 --pout 7 --vin 21.6-57
+    python3 TPS23753_designer.py --vout 5 --pout 7 --fix R_CS=0.39 --fix L_P=150u
+
+Method: https://www.ti.com/lit/an/slva305c/slva305c.pdf
+"""
+import argparse
+import copy
+import sys
+from dataclasses import dataclass, fields
 from typing import Optional
 
 import numpy as np
 
+from ee import divider, eseries
+from ee.loop import margins, plot_bode
+from ee.units import fmt, parse
+
+# Controller limits from the datasheet
+V_CS_LIMIT_MIN = 0.5      # current limit threshold, lowest
+V_CS_LIMIT_MAX = 0.6      # and highest
+V_SLOPE_MIN = 0.09        # internal slope compensation at maximum duty
+DUTY_LIMIT_MIN = 0.76     # maximum duty cycle, lowest
+DUTY_LIMIT_MAX = 0.81     # and highest
+C_CTL_LIMIT = 47e-9
+
+POE_POWER = 12.95         # input power for an IEEE 802.3af device
+TLV431_MAX = 6.0          # cathode voltage
+MOSFET_RATINGS = (60, 80, 100, 150, 200, 250, 300, 400, 500, 600, 650, 800)
+RECTIFIER_RATINGS = (20, 30, 40, 60, 80, 100, 150, 200, 300, 400, 600)
+
 
 @dataclass
 class DesignInputs:
-    """Requirements, assumptions and selected parts. Defaults: 3.3 V / 3 W design."""
-    # ---- Output ----
-    V_OUT_NOM: float = 3.3
-    V_OUT_MIN: float = 3.15
-    V_OUT_RIPPLE: float = 0.05  # 50mV ripple
-    P_OUT_MAX: float = 3.0
-    P_OUT_MIN: float = 0
-    I_OUT_MAX: float = 0.91
-    I_OUT_MIN: float = 0
-
-    # ---- Input ----
-    V_PSE_MAX: float = 57
-    V_PSE_MIN: float = 44
-    I_PSE_MAX: float = 0.35
-    I_PSE_MIN: float = 0
-    V_ADP_NOM: float = 24
-    V_ADP_MIN: float = 21.6
-
-    # ---- Switching frequency ----
+    """Requirements first, then assumptions, then parts. A part left as None is chosen."""
+    # ---- Requirements ----
+    V_OUT_NOM: float
+    P_OUT_MAX: float
+    I_OUT_MAX: Optional[float] = None  # P_OUT_MAX / V_OUT_NOM
+    V_IN_MIN: float = 21.6             # 24 V adapter - 10 %
+    V_IN_MAX: float = 57               # PoE maximum
     FREQ_NOM: float = 250e3
+    V_OUT_RIPPLE: float = 50e-3
+    V_IN_RIPPLE: float = 1
+    PM_TARGET: float = 50              # nominal phase margin, degrees
+    PM_MIN: float = 45                 # over the allowed spread of parts
+    GM_MIN: float = 10                 # nominal gain margin, dB
 
-    # ---- Efficiency target ----
-    N_FB: float = 0.78
-
-    # ---- Duty cycle ----
-    D_MAX_DESIGN: float = 0.6
-
-    # ---- Frequency setting resistor ----
-    R_FRS: float = 60.4e3
-
-    # ---- Blanking interval setting resistor ----
-    BI: float = 2  # 2% 
-    R_BLNK: float = 80.6e3
-
-    # ---- Minimum converter input voltage ----
-    V_ADP_DROP: float = 0.7
-
-    # ---- Primary voltage drops ----
+    # ---- Assumptions ----
+    EFFICIENCY: float = 0.78
+    D_MAX: float = 0.5                 # duty cycle aimed for at V_IN_MIN
+    RIPPLE_RATIO: float = 0.3          # inductor ripple / primary step current
+    BI: float = 2                      # blanking interval, % of the period
+    V_IN_DROP: float = 0.7             # input diode
     R_DS_ON: float = 0.5
-    R_CS_EST: float = 1.2  # initial guess, before the part is selected
-
-    # ---- Secondary and bias voltage drops ----
+    R_CS_EST: Optional[float] = None   # first guess, for the primary voltage drop
     V_DROP_SECONDARY: float = 0.4
-    V_DVC: float = 0.5
-    I_VC: float = 0.005
-    R_VC: float = 50
     V_BIAS_NOM: float = 12
+    V_DVC: float = 0.5
+    I_VC: float = 5e-3
+    R_VC: float = 50
+    C_WDG: float = 200e-12             # winding and MOSFET capacitance
+    V_SPIKE_NEW: float = 25            # leakage spike left by the snubber
 
-    # ---- Select the transformer ----
-    L_P: float = 310e-6  # Primary inductance
-    N_PS: float = 1 / 0.19  # Turns ratio primary to secondary
-    N_PB: float = 1 / 0.7  # Turns ratio primary to bias
-    L_LKG: float = 4.75e-6  # Leakage inductance
+    # ---- Transformer ----
+    N_PS: Optional[float] = None       # turns ratio primary to secondary
+    N_PB: Optional[float] = None       # turns ratio primary to bias
+    L_P: Optional[float] = None
+    L_LKG: Optional[float] = None      # 2.5 % of L_P
 
-    # ---- Current sense resistor ----
-    V_CS_LIM_MIN: float = 0.5  # datasheet VCSMAX minimum
-    R_CS: float = 1.0
-
-    # ---- Snubber ----
-    C_WDG: float = 200e-12
-    V_SPIKE_NEW: float = 25
-    C_SN: float = 4.7e-9  # selected snubber capacitance
+    # ---- Primary side ----
+    R_FRS: Optional[float] = None
+    R_BLNK: Optional[float] = None
+    R_CS: Optional[float] = None
+    C_SN: Optional[float] = None
+    R_SN: Optional[float] = None
 
     # ---- Input filter ----
-    V_IN_RIPPLE: float = 1
-    C_IN2: float = 1e-6
-    ESR_C_IN2: float = 10e-3
-    C_IN1: float = 22e-6
+    C_IN1: float = 22e-6               # electrolytic
     ESR_C_IN1: float = 1.3
-    DELTA_I_C_IN1: float = 0.13
+    DELTA_I_C_IN1: float = 0.13        # its ripple current rating
+    C_IN2: Optional[float] = None      # ceramic
+    ESR_C_IN2: float = 10e-3
+    L_IN: Optional[float] = None
 
     # ---- Output filter ----
-    C_OUT2: float = 2 * 47e-6
+    C_OUT2: Optional[float] = None     # ceramic, effective value at V_OUT_NOM
     C_OUT2_ESR: float = 2e-3
-    C_OUT1: float = 47e-6
-    C_OUT1_ESR: float = 1.25
+    C_OUT1: float = 47e-6              # electrolytic, damps the loop
+    C_OUT1_ESR: float = 1.25           # highest value, including cold
 
-    # ---- Shunt regulator ----
-    V_REF: float = 1.24
-
-    # ---- Output voltage setpoint resistors ----
-    F_IZ: float = 1e3
-    C_IZ_E: float = 4.7e-9
-    R_FBU: float = 41.2e3
-    R_FBL: float = 24.3e3
-
-    # ---- Opto-Isolator ----
-    CTR_2mA: float = 0.85  # from datasheet, at 2mA LED current
+    # ---- Feedback ----
+    V_REF: float = 1.24                # TLV431
+    R_FBU: Optional[float] = None
+    R_FBL: Optional[float] = None
+    CTR: float = 0.85                  # lowest optocoupler CTR at I_LED_OPTO
+    F_OPTO: Optional[float] = 50e3     # lowest optocoupler bandwidth, None ignores it
     V_LED_OPTO: float = 1.1
-    I_LED_OPTO: float = 2e-3
-    F_OPTO: Optional[float] = None  # bandwidth from datasheet at a load near R_CTL, None leaves it out
-
-    # ---- Opto-Isolator LED Bias Current ----
-    R_OB: float = 560
-
-    # ---- Opto-Isolator transistor bias current ----
-    V_ZDC_MAX: float = 1.7
-    V_CS_MAX: float = 0.55
+    I_LED_OPTO: Optional[float] = None # 2 mA, less with a high CTR
+    R_OB: Optional[float] = None
     V_B: float = 5
-    R_CTL: float = 1.82e3
+    V_ZDC_MAX: float = 1.7
+    R_CTL: Optional[float] = None
 
-    # ---- Crossover frequency ----
-    F0: float = 5.5e3
-
-    # ---- Overall transfer function ----
+    # ---- Loop compensation ----
+    F0: Optional[float] = None
     K_CTL: float = 2
-
-    # ---- Compensate opto-isolator or inner loop ----
-    G_MO_TARGET: float = 0.75  # initial estimate at F0
-    C_CTL: float = 15e-9
-
-    # ---- Inner loop control zero resistor ----
-    R_ZCTL: float = 750  # raised from R_CTL / 10, see examples/poe_loop_tolerance.py
+    G_MO_TARGET: float = 0.75
+    C_CTL: Optional[float] = None
+    R_ZCTL: Optional[float] = None
+    R_IZ: Optional[float] = None
+    C_IZ: Optional[float] = None
+    C_IP: Optional[float] = None
 
 
 class Designer:
-    def __init__(self, inputs=None):
-        vars(self).update(vars(inputs or DesignInputs()))
+    """Attributes ending in _E are calculated; the plain name is the part used."""
 
-        # ---- Frequency setting resistor ----
-        self.R_FRS_E = 15e9 / self.FREQ_NOM # datasheet: R(kΩ) = 15000 / f(kHz)
-
-        # ---- Blanking interval setting resistor ----
-        self.T_BLNK = (self.BI / 100) / self.FREQ_NOM
-        self.R_BLNK_E = self.T_BLNK * 1e12 # datasheet: R(kΩ) = t(ns)
-
+    def __init__(self, inputs):
+        vars(self).update(vars(inputs))
         self.j = 1j
+        self.fixed = {f.name for f in fields(inputs)
+                      if f.default is None and getattr(inputs, f.name) is not None}
+        self.check_inputs()
+        if self.I_OUT_MAX is None:
+            self.I_OUT_MAX = self.P_OUT_MAX / self.V_OUT_NOM
+        self.R_LOAD = self.V_OUT_NOM ** 2 / self.P_OUT_MAX
 
-        # ---- Maximum adapter input current ----
-        self.I_ADP_MAX = self.P_OUT_MAX / (self.V_ADP_MIN * self.N_FB)
+        self.design_timing()
+        self.design_transformer()
+        self.design_primary()
+        self.design_input_filter()
+        self.design_output_filter()
+        self.design_feedback()
+        self.design_compensation()
+        self.find_opto_limits()
+        self.warnings = self.find_warnings()
 
-        # ---- Minimum converter input voltage ----
-        self.V_FLYBACK_MIN = self.V_ADP_MIN - self.V_ADP_DROP
+    def check_inputs(self):
+        for f in fields(DesignInputs):
+            value = getattr(self, f.name)
+            if value is not None and not value > 0:
+                raise ValueError(f"{f.name} must be positive")
+        if self.V_IN_MIN - self.V_IN_DROP <= 0 or self.V_IN_MAX < self.V_IN_MIN:
+            raise ValueError("input range must be low-high and above the input diode drop")
+        if not self.D_MAX < DUTY_LIMIT_MIN:
+            raise ValueError(f"D_MAX must be below the controller's {DUTY_LIMIT_MIN:.0%} limit")
+        lowest = self.V_LED_OPTO + self.V_REF + 0.15
+        if self.V_OUT_NOM < lowest + 0.3:
+            raise ValueError(f"V_OUT_NOM must be at least {lowest + 0.3:.1f} V to drive the "
+                             f"optocoupler LED and shunt regulator")
 
-        #
-        # ==== Flyback transformer ====
-        #
+    def select(self, name, value, series="E96", rounding="nearest"):
+        """Store the calculated value, and use a preferred one unless it is fixed."""
+        setattr(self, name + "_E", value)
+        if getattr(self, name) is None:
+            below, above = eseries.neighbours(value, series)
+            chosen = {"nearest": eseries.nearest(value, series), "down": below, "up": above}
+            setattr(self, name, chosen[rounding])
 
-        # ---- Primary voltage drops ----
-        self.V_DROP_PRIMARY = 2 * self.I_ADP_MAX * (self.R_DS_ON + self.R_CS_EST)
+    # =========================
+    # Power stage
+    # =========================
+    def design_timing(self):
+        self.select("R_FRS", 15e9 / self.FREQ_NOM)  # datasheet: R(kΩ) = 15000 / f(kHz)
+        self.T_BLNK = (self.BI / 100) / self.FREQ_NOM
+        self.select("R_BLNK", self.T_BLNK * 1e12)   # datasheet: R(kΩ) = t(ns)
 
-        # ---- Secondary and bias voltage drops ----
-        self.I_SECONDARY = (self.V_FLYBACK_MIN / self.V_OUT_MIN) * 2 * self.I_ADP_MAX
+    def set_input(self, v_in):
+        """Duty cycle and power stage gain at one input voltage, full load."""
+        self.V_IN = v_in
+        self.V_FLYBACK = v_in - self.V_IN_DROP
+        self.I_IN = self.P_OUT_MAX / (v_in * self.EFFICIENCY)
+        self.V_DROP_PRIMARY = 2 * self.I_IN * (self.R_DS_ON + self.R_CS_EST)
+        self.V_PRIMARY = self.V_FLYBACK - self.V_DROP_PRIMARY
+        if self.V_PRIMARY <= 0:
+            raise ValueError("primary voltage drop is larger than the input, use lower R_DS_ON")
+        if self.N_PS is not None:
+            self.V_REFLECTED = (self.V_OUT_NOM + self.V_DROP_SECONDARY) * self.N_PS
+            self.D = self.V_REFLECTED / (self.V_PRIMARY + self.V_REFLECTED)
+        if None not in (self.N_PS, self.L_P, self.R_CS):
+            self.K_MPS = (1 - self.D) * self.N_PS / self.R_CS
+            self.RHPZ = self.R_LOAD * (self.N_PS * (1 - self.D)) ** 2 / (2 * np.pi * self.D * self.L_P)
+
+    def at(self, v_in, **parts):
+        """This built board at another input voltage, or with other actual parts."""
+        d = copy.copy(self)
+        vars(d).update(parts)
+        d.set_input(v_in)
+        return d
+
+    def design_transformer(self):
+        if self.R_CS_EST is None:
+            # Aim for the lowest current limit at about 1.2 x twice the input current
+            self.R_CS_EST = V_CS_LIMIT_MIN / (2.4 * self.P_OUT_MAX / (self.V_IN_MIN * self.EFFICIENCY))
+        self.set_input(self.V_IN_MIN)
+
+        # ---- Turns ratios ----
+        duty_ratio = self.D_MAX / (1 - self.D_MAX)
         self.V_DROP_BIAS = self.V_DVC + self.I_VC * self.R_VC
+        self.N_PS_E = duty_ratio * self.V_PRIMARY / (self.V_OUT_NOM + self.V_DROP_SECONDARY)
+        if self.N_PS is None:
+            self.N_PS = float(f"{self.N_PS_E:.2g}")
+        self.set_input(self.V_IN_MIN)
+        self.N_PB_E = self.V_REFLECTED / (self.V_BIAS_NOM + self.V_DROP_BIAS)
+        if self.N_PB is None:
+            self.N_PB = float(f"{self.N_PB_E:.2g}")
 
-        # ---- Required transformer turns ratios ----
-        self.N_P_S = (self.D_MAX_DESIGN / (1 - self.D_MAX_DESIGN)) * ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) / (self.V_OUT_NOM + self.V_DROP_SECONDARY))
-        self.N_P_B = (self.D_MAX_DESIGN / (1 - self.D_MAX_DESIGN)) * ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) / (self.V_DROP_BIAS + self.V_BIAS_NOM))
+        # ---- Primary inductance and currents ----
+        self.I_DCFB_MAX = self.P_OUT_MAX / (self.V_FLYBACK * self.EFFICIENCY)
+        self.I_PRI_STEP = self.I_DCFB_MAX / self.D
+        volt_seconds = self.V_PRIMARY * self.D / self.FREQ_NOM
+        self.select("L_P", volt_seconds / (self.RIPPLE_RATIO * self.I_PRI_STEP), "E24")
+        if self.L_LKG is None:
+            self.L_LKG = 0.025 * self.L_P
+        self.DELTA_I_L_PRIMARY = volt_seconds / self.L_P
+        self.I_PRIMARY_PEAK = self.I_PRI_STEP + self.DELTA_I_L_PRIMARY / 2
 
-        # ---- Target peak primary current ----
-        self.I_PEAK = 4/3 * ((self.I_OUT_MAX / self.N_P_S) * (1 / (1 - self.D_MAX_DESIGN)))
+        # ---- Secondary currents ----
+        self.I_SEC_STEP = self.I_OUT_MAX / (1 - self.D)
+        self.I_SECONDARY_PEAK = self.N_PS * self.I_PRIMARY_PEAK
+        self.DELTA_I_L_SECONDARY = 2 * (self.I_SECONDARY_PEAK - self.I_SEC_STEP)
 
-        # ---- Primary inductance  ----
-        self.L_PRIM = (self.D_MAX_DESIGN / self.FREQ_NOM) * ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) / (0.5 * self.I_PEAK))
-
-        # ---- Actual duty cycle at vlotage using selected transformer ----
-        self.D_MAX_ACTUAL = ((self.V_OUT_NOM + self.V_DROP_SECONDARY) * self.N_PS) / ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) + ((self.V_OUT_NOM + self.V_DROP_SECONDARY) * self.N_PS))
-
-        # ---- Primary currents ----
-        self.I_DCFB_MAX = self.P_OUT_MAX / (self.V_FLYBACK_MIN * self.N_FB)
-        self.I_PRI_STEP = self.I_DCFB_MAX / self.D_MAX_ACTUAL
-        self.DELTA_I_L_PRIMARY = ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) / self.L_P) * (self.D_MAX_ACTUAL / self.FREQ_NOM)
-        self.I_PRIMARY_PEAK = self.I_PRI_STEP + (self.DELTA_I_L_PRIMARY / 2)
-
-        #
-        # ==== Power train ====
-        #
-
-        # ---- Current sense resistor ----
-        self.R_CS_MAX = self.V_CS_LIM_MIN / self.I_PRIMARY_PEAK
+    def design_primary(self):
+        # ---- Current sense resistor, 10 % below the limit ----
+        self.R_CS_MAX = V_CS_LIMIT_MIN / self.I_PRIMARY_PEAK
+        self.select("R_CS", 0.9 * self.R_CS_MAX, "E24", "down")
+        self.set_input(self.V_IN_MIN)
+        self.I_LIMIT_MAX = V_CS_LIMIT_MAX / self.R_CS
 
         # ---- Snubber ----
         self.V_SPIKE = self.I_PRIMARY_PEAK * np.sqrt(self.L_LKG / self.C_WDG)
-        self.C_SN_MIN = ((self.V_SPIKE / self.V_SPIKE_NEW)**2) * self.C_WDG # snubber capacitance
-        self.R_SN = 200 / (self.FREQ_NOM * self.C_SN)                   # snubber resistor
+        self.select("C_SN", (self.V_SPIKE / self.V_SPIKE_NEW) ** 2 * self.C_WDG, "E12", "up")
+        self.select("R_SN", 200 / (self.FREQ_NOM * self.C_SN), "E24")
 
-        # ---- Input filter ----
-        self.C_IN_MIN = ((self.I_PRI_STEP - self.I_DCFB_MAX) * self.D_MAX_ACTUAL) / (self.FREQ_NOM * self.V_IN_RIPPLE)
+        # ---- Voltage stress at the highest input ----
+        self.V_DS_MAX = self.V_IN_MAX + self.V_REFLECTED + self.V_SPIKE_NEW
+        self.V_RECTIFIER = self.V_OUT_NOM + self.V_IN_MAX / self.N_PS
 
-        self.DELTA_V_C_IN2 = (((self.I_PRI_STEP - self.I_DCFB_MAX) * self.D_MAX_ACTUAL) / (self.FREQ_NOM * self.C_IN2)) + (self.I_PRI_STEP * self.ESR_C_IN2)
-
+    def design_input_filter(self):
+        ripple_current = self.I_PRI_STEP - self.I_DCFB_MAX
+        on_time = self.D / self.FREQ_NOM
+        self.select("C_IN2", ripple_current * on_time / self.V_IN_RIPPLE, "E6", "up")
+        self.DELTA_V_C_IN2 = ripple_current * on_time / self.C_IN2 + self.I_PRI_STEP * self.ESR_C_IN2
         self.DELTA_V_C_IN1 = self.DELTA_I_C_IN1 * self.ESR_C_IN1
+        # The electrolytic can take all the ripple of a small converter
+        excess = ripple_current - self.DELTA_I_C_IN1
+        self.L_IN_E = None
+        if excess > 0:
+            self.select("L_IN", (self.DELTA_V_C_IN1 + self.DELTA_V_C_IN2) / excess * on_time, "E12", "up")
 
-        self.L_IN = ((self.DELTA_V_C_IN1 + self.DELTA_V_C_IN2) / (self.I_PRI_STEP - self.I_DCFB_MAX - self.DELTA_I_C_IN1)) * (self.D_MAX_ACTUAL / self.FREQ_NOM)
+    def design_output_filter(self):
+        ripple_current = self.I_SEC_STEP - self.I_OUT_MAX
+        charge = ripple_current * (1 - self.D) / self.FREQ_NOM
+        self.C_OUT_MIN = charge / self.V_OUT_RIPPLE
+        self.select("C_OUT2", self.C_OUT_MIN / 0.9, "E6", "up")  # leave 10 % of the ripple for ESR
+        self.C_OUT2_ESR_MAX = (self.V_OUT_RIPPLE - charge / self.C_OUT2) / ripple_current
+        self.DELTA_V_OUT = charge / self.C_OUT2 + ripple_current * self.C_OUT2_ESR
 
-        # ---- Secondary currents -----
-        self.I_SEC_STEP = self.I_OUT_MAX / (1 - self.D_MAX_ACTUAL)
-        self.DELTA_I_L_SECONDARY = 2 * ((self.N_PS * self.I_PRIMARY_PEAK) - self.I_SEC_STEP)
-        self.I_SECONDARY_PEAK = self.N_PS * self.I_PRIMARY_PEAK
+    # =========================
+    # Feedback
+    # =========================
+    def design_feedback(self):
+        # ---- Output voltage setpoint, upper resistor 30 k to 50 k ----
+        ratio = self.V_OUT_NOM / self.V_REF - 1
+        if self.R_FBU is None and self.R_FBL is None:
+            options = [divider.design(self.V_OUT_NOM, vref=self.V_REF, upper=u, count=1)[0]
+                       for u in eseries.values(30e3, 50e3)]
+            best = min(options, key=lambda d: abs(d.error))
+            self.R_FBU, self.R_FBL = best.upper, best.lower
+        self.select("R_FBU", (self.R_FBL or 0) * ratio or self.R_FBU)
+        self.select("R_FBL", self.R_FBU / ratio)
+        self.V_OUT_SET = divider.feedback_vout(self.R_FBU, self.R_FBL, self.V_REF)
 
-        # ---- Output filter ----
-        self.C_OUT_MIN = ((self.I_SEC_STEP - self.I_OUT_MAX) * (1 - self.D_MAX_ACTUAL)) / (self.FREQ_NOM * self.V_OUT_RIPPLE)
-        self.DELTA_V_C_OUT2 = (((self.I_SEC_STEP - self.I_OUT_MAX) * (1 - self.D_MAX_ACTUAL)) / (self.FREQ_NOM * self.C_OUT2)) + (self.I_SEC_STEP - self.I_OUT_MAX) * self.C_OUT2_ESR
-
-        #
-        # ==== Feedback loop ====
-        #
-
-        # ---- Output voltage setpoint resistors ----
-        # Choose RFBU based on expected integrator midband gain and zero location. Estimate the integrator zero
-        # location to be approximately 1 kHz, integrator zero capacitors are from 1 nF–10 nF, and low integrator
-        # gain.
-        self.R_IZ_E = 1 / (2 * np.pi * self.F_IZ * self.C_IZ_E)
-
-        self.R_FBU_E = self.R_IZ_E
-
-        self.R_FBL_E = (self.V_REF * self.R_FBU) / (self.V_OUT_NOM - self.V_REF)
-
-        # ---- Opto-Isolator LED Bias Current ----
+        # ---- Optocoupler LED and transistor bias ----
         self.V_LED_OPTO_K = self.V_REF + 0.15
-        self.R_OB_E = (self.V_OUT_NOM - self.V_LED_OPTO - self.V_LED_OPTO_K) / self.I_LED_OPTO
+        if self.I_LED_OPTO is None:
+            # Keeps R_CTL near 2 kΩ, so that C_CTL stays below its limit
+            self.I_LED_OPTO = min(2e-3, (self.V_B - self.V_ZDC_MAX) / (1.95e3 * self.CTR))
+        led_voltage = self.V_OUT_NOM - self.V_LED_OPTO - self.V_LED_OPTO_K
+        self.select("R_OB", led_voltage / self.I_LED_OPTO, rounding="down")
+        self.I_LED_MAX = led_voltage / self.R_OB
+        self.select("R_CTL", (self.V_B - self.V_ZDC_MAX) / (self.I_LED_MAX * self.CTR), rounding="up")
 
-        # ---- Opto-Isolator transistor bias current ----
-        self.V_CTL_MAX = self.V_ZDC_MAX + 2 * self.V_CS_MAX
-        self.V_CTL_MOM = (self.V_ZDC_MAX + self.V_CTL_MAX) / 2
-
-        self.R_CTL_E = (self.V_B - self.V_ZDC_MAX) / (self.I_LED_OPTO * self.CTR_2mA)
-
-        #
-        # ==== Frequency characteristics ====
-        #
-
-        # ---- Modulator power stage (MPS) gain and right-half-plane zero (RHPZ) ----
-        self.K_MPS = ((1 - self.D_MAX_ACTUAL) * self.N_PS) / self.R_CS
-        self.R_LOAD = (self.V_OUT_NOM ** 2) / self.P_OUT_MAX
-        self.RHPZ = self.R_LOAD * ( ((self.N_PS * (1 - self.D_MAX_ACTUAL)) ** 2) / (2 * np.pi * self.D_MAX_ACTUAL * self.L_P) )
-
-        #
-        # ==== Loop compensation ====
-        #
-
-        # ---- Crossover frequency ----
-        self.w0 = 2 * np.pi * self.F0
-
-        # ---- Compensate opto-isolator or inner loop ----
-        self.C_CTL_E = self.C_ctl(self.w0, self.G_MO_TARGET)
-        if self.C_CTL > 47e-9:
-            raise ValueError(f"Selected C_CTL {self.fmt(self.C_CTL, 'F')} is above the 47 nF limit")
-
-        # ---- Inner loop control zero resistor ----
-        self.R_ZCTL_E = self.R_CTL / 10
-
-        # ----- Outer loop compensation ----
-        self.compensate()
-
-    def compensate(self):
-        self.G_MO = np.abs(self.gmo(self.w0))
-        if self.G_MO >= 1:
-            raise ValueError(f"G_MO at F0 is {self.G_MO:.2f}, must be below 1")
-        self.R_IZ = self.R_FBU * ((1 / self.G_MO) - 1)
-        self.C_IZ = 5 / (2 * np.pi * self.R_IZ * self.F0)
-        self.C_IP = 1 / (20 * np.pi * self.R_IZ * self.F0)
-
-    def fmt(self, v, unit=""):
-        v_abs = abs(v)
-
-        if v_abs >= 1e9:
-            return f"{v/1e9:.3g} G{unit}"
-        elif v_abs >= 1e6:
-            return f"{v/1e6:.3g} M{unit}"
-        elif v_abs >= 1e3:
-            return f"{v/1e3:.3g} k{unit}"
-        elif v_abs >= 1:
-            return f"{v:.3g} {unit}"
-        elif v_abs >= 1e-3:
-            return f"{v*1e3:.3g} m{unit}"
-        elif v_abs >= 1e-6:
-            return f"{v*1e6:.3g} µ{unit}"
-        elif v_abs >= 1e-9:
-            return f"{v*1e9:.3g} n{unit}"
+    def design_compensation(self):
+        """Highest crossover that meets the phase margins at both input limits."""
+        if self.R_ZCTL is not None:
+            zeros = [self.R_ZCTL]
         else:
-            return f"{v:.3g} {unit}"
-    
-    def C_ctl(self, w, gmo_target=0.75):
-        x = (self.R_CTL / self.R_OB) * (self.CTR_2mA / self.K_CTL) * (abs(self.mpf(w) * self.opto_pole(w)) / gmo_target)
-        
-        if x <= 1:
-            raise ValueError(
-                f"C_CTL not needed: G_MO at F0 is already below target (x = {x:.2f})"
-            )
+            zeros = eseries.values(self.R_CTL * 0.1, self.R_CTL * 0.6, "E24")
 
-        return np.sqrt(x**2 - 1) / (w * self.R_CTL)
+        # TI keeps G_MO at 0.5 to 0.8 and F0 near a quarter of the right-half-plane
+        # zero. Go beyond that only when nothing fits.
+        best = best_score = None
+        for gmo_limit, fraction in ((0.85, 1 / 4), (0.95, 1 / 4), (0.95, 1 / 3)):
+            for f0 in [self.F0] if self.F0 else self.RHPZ * fraction * np.arange(1, 0.29, -0.05):
+                trials = [t for t in (self.try_compensation(f0, rz, gmo_limit) for rz in zeros) if t]
+                for t in trials:
+                    nominal = min(t.phase_margin(v) for v in t.input_limits())
+                    gain = min(t.gain_margin(v) for v in t.input_limits())
+                    spread = min(t.worst_phase_margin(k * t.CTR) for k in (1, 1.5)) - 2
+                    score = min(nominal - self.PM_TARGET, spread - self.PM_MIN, gain - self.GM_MIN)
+                    if best is None or score > best_score:
+                        best, best_score = t, score
+                if best is not None and best_score >= 0:
+                    vars(self).update(vars(best))
+                    return
+        if best is None:
+            raise ValueError("no compensation found: the loop gain is too high, "
+                             "try a higher F0 or R_OB, or a lower CTR")
+        vars(self).update(vars(best))
+
+    def try_compensation(self, f0, r_zctl, gmo_limit):
+        t = copy.copy(self)
+        t.F0, t.R_ZCTL = f0, r_zctl
+        t.w0 = 2 * np.pi * f0
+        t.C_CTL_E = t.C_ctl(t.w0, t.G_MO_TARGET)
+        if t.C_CTL is None:
+            t.C_CTL = min(max(eseries.nearest(t.C_CTL_E or 1e-9, "E12"), 1e-9), C_CTL_LIMIT)
+        t.G_MO = abs(t.gmo(t.w0))
+        if t.R_IZ is None and t.G_MO > gmo_limit:
+            return None
+        t.select("R_IZ", max(t.R_FBU * (1 / t.G_MO - 1), 1.0))
+        t.select("C_IZ", 5 / (2 * np.pi * t.R_IZ * f0), "E12")
+        t.select("C_IP", 1 / (20 * np.pi * t.R_IZ * f0), "E12")
+        return t
+
+    def C_ctl(self, w, gmo_target):
+        """Capacitor that brings G_MO down to the target, 0 if it already is."""
+        x = (self.R_CTL / self.R_OB) * (self.CTR / self.K_CTL) * (abs(self.mpf(w) * self.opto_pole(w)) / gmo_target)
+        return np.sqrt(x**2 - 1) / (w * self.R_CTL) if x > 1 else 0.0
 
     # =========================
-    # MPS current
-    # ========================
+    # Transfer functions
+    # =========================
     def I_mps(self, w):
-        w_rhpz = 2 * np.pi * self.RHPZ
-        return self.K_MPS * (1 - self.j*w / w_rhpz)
+        return self.K_MPS * (1 - self.j * w / (2 * np.pi * self.RHPZ))
 
-    # ========================
-    # Output impedance
-    # ========================
     def Z_out(self, w):
-        j = self.j
+        Zc1 = 1 / (self.j * w * self.C_OUT1) + self.C_OUT1_ESR
+        Zc2 = 1 / (self.j * w * self.C_OUT2) + self.C_OUT2_ESR
+        return 1 / (1 / Zc1 + 1 / Zc2 + 1 / self.R_LOAD)
 
-        Zc1 = 1 / (j*w * self.C_OUT1) + self.C_OUT1_ESR
-        Zc2 = 1 / (j*w * self.C_OUT2) + self.C_OUT2_ESR
-        Zout = 1 / (1/Zc1 + 1/Zc2 + 1/self.R_LOAD)
-
-        return Zout
-    
-    # =========================
-    # MPF transfer function
-    # =========================
     def mpf(self, w):
         return self.I_mps(w) * self.Z_out(w)
 
-    # =========================
-    # Opto-isolator bandwidth
-    # =========================
     def opto_pole(self, w):
         if self.F_OPTO is None:
             return 1
         return 1 / (1 + self.j * w / (2 * np.pi * self.F_OPTO))
 
-    def opto_simplified(self, w):
-        return (self.R_CTL / self.R_OB) * self.CTR_2mA * (1 / (1 + self.j * w * self.C_CTL * self.R_CTL)) * (1 / self.K_CTL) * self.opto_pole(w)
-
-    def gmo_simplified(self, w):
-        return -self.mpf(w) * self.opto_simplified(w)
-    
     def opto(self, w):
-        return (self.R_CTL / self.R_OB) * self.CTR_2mA * ((1 + self.j * w * self.R_ZCTL * self.C_CTL) / (1 + self.j * w * self.C_CTL * (self.R_CTL + self.R_ZCTL))) * (1 / self.K_CTL) * self.opto_pole(w)
-    
+        lag = (1 + self.j * w * self.R_ZCTL * self.C_CTL) / (1 + self.j * w * self.C_CTL * (self.R_CTL + self.R_ZCTL))
+        return (self.R_CTL / self.R_OB) * self.CTR * lag / self.K_CTL * self.opto_pole(w)
+
     def gmo(self, w):
         return -self.mpf(w) * self.opto(w)
-    
-    def integrator_simplified(self, w):
-        return 1 / (self.j * w * self.R_FBU * self.C_IZ)
-    
+
     def integrator(self, w):
         return (self.R_IZ / self.R_FBU) * ((1 + (1 / (self.j * w * self.R_IZ * self.C_IZ))) / (1 + self.j * w * self.R_IZ * self.C_IP))
 
     def fb(self, w):
-        return -self.mpf(w) * self.opto(w) * (self.integrator(w) + 1)
-    
-    def stability_check(self):
-        target_phase_margin = 50
+        return self.gmo(w) * (self.integrator(w) + 1)
 
-        for _ in range(50):
-            fb = self.fb(self.w0)
+    # =========================
+    # Stability
+    # =========================
+    def input_limits(self):
+        return sorted({self.V_IN_MIN, self.V_IN_MAX})
 
-            phase_margin = np.angle(fb, deg=True)
-            gain_db = 20 * np.log10(abs(fb))
+    def margins(self, v_in=None, **parts):
+        d = self.at(v_in or self.V_IN_MIN, **parts)
+        return margins(lambda w: -d.fb(w), 10, 1e6, points=401)
 
-            print(f"Phase margin: {phase_margin:.2f}°")
-            print(f"Loop gain at F0: {gain_db:.2f} dB")
-            
-            if phase_margin >= target_phase_margin:
-                return
-            
-            self.R_ZCTL *= 1.05
-            print(f"→ Increasing R_ZCTL to {self.fmt(self.R_ZCTL, 'Ω')}")
-            self.compensate()
-            print(f"→ New G_MO at F0: {self.G_MO:.2f}")
-            print(f"→ New R_IZ: {self.fmt(self.R_IZ, 'Ω')}")
+    def phase_margin(self, v_in=None, **parts):
+        result = self.margins(v_in, **parts).phase_margin
+        return -180.0 if result is None else result
 
-        raise ValueError(f"Phase margin below {target_phase_margin}° after 50 steps")
+    def gain_margin(self, v_in=None, **parts):
+        result = self.margins(v_in, **parts).gain_margin
+        return float("inf") if result is None else result
 
+    def worst_phase_margin(self, ctr):
+        """Lowest over the input range and the allowed C_OUT1 ESR."""
+        return min(self.phase_margin(v, CTR=ctr, C_OUT1_ESR=esr)
+                   for v in self.input_limits() for esr in (self.C_OUT1_ESR / 5, self.C_OUT1_ESR))
+
+    def find_opto_limits(self):
+        # Lowest: must pull CTL down to zero duty with the LED current available
+        self.CTR_LOW = (self.V_B - self.V_ZDC_MAX) / (self.R_CTL * self.I_LED_MAX)
+        # Highest: phase margin stays above PM_MIN, with 2° kept for the other parts
+        self.CTR_HIGH = None
+        for ctr in np.geomspace(self.CTR_LOW, 10 * self.CTR_LOW, 60):
+            if self.worst_phase_margin(ctr) < self.PM_MIN + 2:
+                break
+            self.CTR_HIGH = float(ctr)
+
+    def find_warnings(self):
+        found = []
+
+        def warn(problem, text):
+            if problem:
+                found.append(text)
+
+        warn(self.R_CS > self.R_CS_MAX, f"R_CS {fmt(self.R_CS, 'Ω')} can limit the current before full load, "
+             f"maximum is {fmt(self.R_CS_MAX, 'Ω')}")
+        warn(self.D > DUTY_LIMIT_MIN, f"duty cycle {self.D:.0%} is above the controller's {DUTY_LIMIT_MIN:.0%} limit")
+        slope = V_SLOPE_MIN / (DUTY_LIMIT_MAX / self.FREQ_NOM)
+        needed = (self.V_REFLECTED - self.V_PRIMARY) / self.L_P * self.R_CS / 2
+        warn(needed > slope, "duty cycle is above 50 % and the internal slope compensation is too small, "
+             "lower D_MAX or N_PS")
+        warn(self.P_OUT_MAX / self.EFFICIENCY > POE_POWER, f"input power {self.P_OUT_MAX / self.EFFICIENCY:.1f} W "
+             f"is above the {POE_POWER} W PoE limit (802.3af)")
+        warn(self.C_SN < 0.99 * self.C_SN_E, f"C_SN is below the calculated {fmt(self.C_SN_E, 'F')}")
+        warn(self.C_IN2 < 0.99 * self.C_IN2_E, f"C_IN2 is below the calculated {fmt(self.C_IN2_E, 'F')}")
+        warn(self.DELTA_V_OUT > 1.01 * self.V_OUT_RIPPLE, f"output ripple {fmt(self.DELTA_V_OUT, 'V')} is above "
+             f"the {fmt(self.V_OUT_RIPPLE, 'V')} target")
+        warn(abs(self.V_OUT_SET / self.V_OUT_NOM - 1) > 0.01, f"feedback resistors set {fmt(self.V_OUT_SET, 'V', 4)}, "
+             f"{self.V_OUT_SET / self.V_OUT_NOM - 1:+.1%} from the target")
+        warn(self.V_OUT_NOM - self.V_LED_OPTO > TLV431_MAX, "the output is too high for a TLV431 cathode (6 V), "
+             "use a shunt regulator with the same reference and a higher rating")
+        warn(self.C_CTL > C_CTL_LIMIT * 1.001, f"C_CTL {fmt(self.C_CTL, 'F')} is above the {fmt(C_CTL_LIMIT, 'F')} limit")
+        for v in self.input_limits():
+            pm = self.phase_margin(v)
+            warn(pm < self.PM_TARGET, f"phase margin at {v:g} V input is {pm:.1f}°, target is {self.PM_TARGET:g}°")
+            gm = self.gain_margin(v)
+            warn(gm < self.GM_MIN, f"gain margin at {v:g} V input is {gm:.1f} dB, minimum is {self.GM_MIN:g} dB")
+        warn(self.F_OPTO is None, "optocoupler bandwidth is not modelled, real phase margin is lower")
+        warn(self.CTR_LOW > 1.02 * self.CTR, f"at light load the optocoupler needs a CTR of {self.CTR_LOW:.0%}, "
+             f"above the {self.CTR:.0%} assumed: lower R_OB or raise R_CTL")
+        warn(self.CTR_HIGH is None, f"no optocoupler CTR keeps the phase margin above {self.PM_MIN:g}°")
+        return found
+
+    # =========================
+    # Output
+    # =========================
     def pretty(self):
-        print("\n=== DESIGN SUMMARY ===\n")
+        def row(label, text):
+            print(f"  {label:<11}: {text}")
 
-        print("---- Output ----")
-        print(f"Vout        : {self.fmt(self.V_OUT_NOM, 'V')}")
-        print(f"Iout max    : {self.fmt(self.I_OUT_MAX, 'A')}")
-        print(f"Pout max    : {self.fmt(self.P_OUT_MAX, 'W')}")
-        print(f"Ripple      : {self.fmt(self.V_OUT_RIPPLE, 'V')}")
+        def part(name, unit):
+            calculated = getattr(self, name + "_E", None)
+            used = fmt(getattr(self, name), unit)
+            note = "fixed" if name in self.fixed else ""
+            print(f"  {name:<11}: {used:<10}  {fmt(calculated, unit) if calculated else '-':<10}  {note}".rstrip())
 
-        print("\n---- Input ----")
-        print(f"PSE range      : {self.fmt(self.V_PSE_MIN, 'V')} - {self.fmt(self.V_PSE_MAX, 'V')}")
-        print(f"Adapter        : {self.fmt(self.V_ADP_NOM, 'V')} (min {self.fmt(self.V_ADP_MIN, 'V')})")
+        def rating(voltage, ratings, headroom):
+            needed = headroom * voltage
+            return next((f"{r} V" for r in ratings if r >= needed), f"above {needed:.0f} V")
 
-        print("\n---- Transformer ----")
-        print(f"L_primary(est.): {self.fmt(self.L_PRIM, 'H')}")
-        print(f"L_primary      : {self.fmt(self.L_P, 'H')}")
-        print(f"Np:Ns(est.)    : {self.N_P_S:.2f}")
-        print(f"Np:Ns          : {self.N_PS:.2f}")
-        print(f"Np:Nbias(est.) : {self.N_P_B:.2f}")
-        print(f"Np:Nbias       : {self.N_PB:.2f}")
-        print(f"Ipk primary    : {self.fmt(self.I_PRIMARY_PEAK, 'A')}")
+        print(f"\n=== {self.V_OUT_NOM:g} V, {fmt(self.P_OUT_MAX, 'W')} from {self.V_IN_MIN:g}-{self.V_IN_MAX:g} V ===")
 
-        print("\n---- Primary Side ----")
-        print(f"Rcs(max)       : {self.fmt(self.R_CS_MAX, 'Ω')}")
-        print(f"Rcs            : {self.fmt(self.R_CS, 'Ω')}")
-        print(f"Fswitch        : {self.fmt(self.FREQ_NOM, 'Hz')}")
-        print(f"Duty max       : {self.D_MAX_ACTUAL*100:.1f} %")
+        print("\nWhat to buy")
+        row("Transformer", f"{fmt(self.L_P, 'H')} primary, turns {self.N_PS:.3g}:1 to output, {self.N_PB:.3g}:1 to bias, "
+            f"saturation above {fmt(self.I_LIMIT_MAX, 'A')}, leakage below {fmt(self.L_LKG, 'H')}")
+        row("MOSFET", f"{rating(self.V_DS_MAX, MOSFET_RATINGS, 1.2)} (sees {self.V_DS_MAX:.0f} V), "
+            f"below {fmt(self.R_DS_ON, 'Ω')}")
+        row("Rectifier", f"{rating(self.V_RECTIFIER, RECTIFIER_RATINGS, 1.5)} (sees {self.V_RECTIFIER:.0f} V), "
+            f"{fmt(self.I_SECONDARY_PEAK, 'A')} peak, {fmt(self.I_OUT_MAX, 'A')} average")
+        if self.CTR_HIGH is None:
+            row("Optocoupler", "none fits, see the warnings")
+        else:
+            bandwidth = f", bandwidth at least {fmt(self.F_OPTO, 'Hz')} with a {fmt(self.R_CTL, 'Ω')} load" if self.F_OPTO else ""
+            row("Optocoupler", f"CTR {self.CTR_LOW:.0%} to {self.CTR_HIGH:.0%} at {fmt(self.I_LED_MAX, 'A')}, "
+                f"over temperature and age{bandwidth}")
+        row("C_OUT1", f"{fmt(self.C_OUT1, 'F')} electrolytic, ESR {fmt(self.C_OUT1_ESR / 5, 'Ω')} to "
+            f"{fmt(self.C_OUT1_ESR, 'Ω')} including cold")
+        row("C_OUT2", f"{fmt(self.C_OUT2, 'F')} ceramic, effective at {self.V_OUT_NOM:g} V, "
+            f"ESR below {fmt(max(self.C_OUT2_ESR_MAX, 0), 'Ω', 2)}")
+        row("C_IN1", f"{fmt(self.C_IN1, 'F')} electrolytic, above {1.2 * self.V_IN_MAX:.0f} V, "
+            f"{fmt(self.DELTA_I_C_IN1, 'A')} ripple rating")
 
-        print("\n---- Timing ----")
-        print(f"R_FRS(est.)    : {self.fmt(self.R_FRS_E, 'Ω')}")
-        print(f"R_FRS          : {self.fmt(self.R_FRS, 'Ω')}")
-        print(f"R_BLNK(est.)   : {self.fmt(self.R_BLNK_E, 'Ω')}")
-        print(f"R_BLNK         : {self.fmt(self.R_BLNK, 'Ω')}")
+        print(f"\n  {'Part':<11}: {'Use':<10}  Calculated")
+        for name, unit in (("R_FRS", "Ω"), ("R_BLNK", "Ω"), ("R_CS", "Ω"), ("C_SN", "F"), ("R_SN", "Ω"),
+                           ("C_IN2", "F"), ("L_IN", "H"), ("C_OUT2", "F"), ("R_FBU", "Ω"), ("R_FBL", "Ω"),
+                           ("R_OB", "Ω"), ("R_CTL", "Ω"), ("C_CTL", "F"), ("R_ZCTL", "Ω"), ("R_IZ", "Ω"),
+                           ("C_IZ", "F"), ("C_IP", "F")):
+            if getattr(self, name) is None:
+                row(name, "not needed")
+            else:
+                part(name, unit)
 
-        print("\n---- Snubber ----")
-        print(f"Csn(est.)      : {self.fmt(self.C_SN_MIN, 'F')}")
-        print(f"Csn            : {self.fmt(self.C_SN, 'F')}")
-        print(f"Rsn            : {self.fmt(self.R_SN, 'Ω')}")
+        print("\nOperating point")
+        row("Duty cycle", f"{self.D:.1%} at {self.V_IN_MIN:g} V")
+        row("Primary", f"{fmt(self.I_PRIMARY_PEAK, 'A')} peak")
+        row("Output", f"{fmt(self.V_OUT_SET, 'V', 4)}, {fmt(self.DELTA_V_OUT, 'V')} ripple")
 
-        print("\n---- Input Filter ----")
-        print(f"Cin min        : {self.fmt(self.C_IN_MIN, 'F')}")
-        print(f"Cin1           : {self.fmt(self.C_IN1, 'F')}")
-        print(f"Cin2           : {self.fmt(self.C_IN2, 'F')}")
-        print(f"Lin            : {self.fmt(self.L_IN, 'H')}")
+        print("\nStability at full load")
+        for v in self.input_limits():
+            m = self.margins(v)
+            if m.crossover is None:
+                row(f"{v:g} V", "no crossover")
+                continue
+            gain = f", {m.gain_margin:.1f} dB gain margin" if m.gain_margin is not None else ""
+            row(f"{v:g} V", f"{fmt(m.crossover, 'Hz')} crossover, {m.phase_margin:.1f}° phase margin{gain}")
 
-        print("\n---- Output Filter ----")
-        print(f"Cout min       : {self.fmt(self.C_OUT_MIN, 'F')}")
-        print(f"Cout1          : {self.fmt(self.C_OUT1, 'F')}")
-        print(f"Cout2          : {self.fmt(self.C_OUT2, 'F')}")
+        if self.warnings:
+            print("\nWarnings")
+            for text in self.warnings:
+                print(f"  ! {text}")
+        print()
 
-        print("\n======================\n")
-
-        print("\n=== FEEDBACK CONTROL ===\n")
-
-        print("---- Shunt regulator ----")
-        print(f"Vref            : {self.fmt(self.V_REF, 'V')}")
-        
-        print("\n---- Voltage setpoint resistors ----")
-        print(f"R_FBU(est.)     : {self.fmt(self.R_FBU_E, 'Ω')}")
-        print(f"R_FBU           : {self.fmt(self.R_FBU, 'Ω')}")
-        
-        print(f"R_FBL(est.)     : {self.fmt(self.R_FBL_E, 'Ω')}")
-        print(f"R_FBL           : {self.fmt(self.R_FBL, 'Ω')}")
-
-        print("\n---- Opto-Isolator ----")
-        print(f"R_OB(est.)      : {self.fmt(self.R_OB_E, 'Ω')}")
-        print(f"R_OB            : {self.fmt(self.R_OB, 'Ω')}")
-        
-        print(f"R_CTL(est.)     : {self.fmt(self.R_CTL_E, 'Ω')}")
-        print(f"R_CTL           : {self.fmt(self.R_CTL, 'Ω')}")
-        
-        print(f"C_CTL(est.)     : {self.fmt(self.C_CTL_E, 'F')}")
-        print(f"C_CTL           : {self.fmt(self.C_CTL, 'F')}")
-        
-        print(f"R_ZCTL(est.)    : {self.fmt(self.R_ZCTL_E, 'Ω')}")
-        print(f"R_ZCTL          : {self.fmt(self.R_ZCTL, 'Ω')}")
-
-        f_opto = self.fmt(self.F_OPTO, 'Hz') if self.F_OPTO else "not modelled, real phase margin is lower"
-        print(f"F_OPTO          : {f_opto}")
-
-        print("\n---- Loop compensation ----")
-        print(f"F0              : {self.fmt(self.F0, 'Hz')}")
-        print(f"G_MO            : {self.G_MO:.2f}")
-        print(f"R_IZ(est.)      : {self.fmt(self.R_IZ_E, 'Ω')}")
-        print(f"R_IZ            : {self.fmt(self.R_IZ, 'Ω')}")
-        print(f"C_IZ(est.)      : {self.fmt(self.C_IZ_E, 'F')}")
-        print(f"C_IZ            : {self.fmt(self.C_IZ, 'F')}")
-        print(f"C_IP            : {self.fmt(self.C_IP, 'F')}")
-
-    def plot_mpf(self, fmin=1e3, fmax=1e6, points=1000):
-        import matplotlib.pyplot as plt
-
-        freqs = np.logspace(np.log10(fmin), np.log10(fmax), points)
-        w = 2 * np.pi * freqs
-
-        mpf_vals = np.array([self.mpf(wi) for wi in w])
-
-        mag = 20 * np.log10(np.abs(mpf_vals))
-        phase = np.angle(mpf_vals, deg=True)
-
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
-
-        # ---- Magnitude ----
-        ax1.semilogx(freqs, mag)
-        ax1.set_ylabel("MPF Gain (dB)")
-        ax1.grid(True)
-
-        # ---- Phase ----
-        ax2.semilogx(freqs, phase)
-        ax2.set_ylabel("Phase (deg)")
-        ax2.set_xlabel("Frequency (Hz)")
-        ax2.grid(True)
-
-        plt.suptitle("Modulator Power Stage (MPF) Bode Plot")
-        plt.show()
+    def plot(self, v_in=None, path=None):
+        v = v_in or self.V_IN_MIN
+        d = self.at(v)
+        plot_bode(lambda w: -d.fb(w), 10, 1e6, title=f"Loop gain at {v:g} V input", path=path)
 
 
-def main():
-    designer = Designer()
+def _value(text):
+    try:
+        return parse(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _range(text):
+    low, _, high = text.partition("-")
+    return _value(low), _value(high or low)
+
+
+def _fix(text):
+    name, _, value = text.partition("=")
+    if name not in {f.name for f in fields(DesignInputs)} or not value:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=VALUE with a name from DesignInputs")
+    return name, _value(value)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="TPS23753 flyback converter designer")
+    parser.add_argument("--vout", type=_value, required=True, help="output voltage")
+    parser.add_argument("--pout", type=_value, required=True, help="output power in W")
+    parser.add_argument("--vin", type=_range, default=(21.6, 57.0), help="input range, default 21.6-57")
+    parser.add_argument("--freq", type=_value, default=250e3, help="switching frequency, default 250k")
+    parser.add_argument("--ripple", type=_value, default=50e-3, help="output ripple, default 50m")
+    parser.add_argument("--pm", type=_value, default=50, help="phase margin target in degrees, default 50")
+    parser.add_argument("--ctr", type=_value, default=0.85, help="lowest optocoupler CTR, default 0.85")
+    parser.add_argument("--opto-bw", type=_value, default=50e3, help="lowest optocoupler bandwidth, default 50k")
+    parser.add_argument("--fix", type=_fix, action="append", default=[], metavar="NAME=VALUE",
+                        help="use this part or assumption, e.g. R_CS=0.39 (repeatable)")
+    parser.add_argument("--plot", action="store_true", help="show the Bode plot")
+    args = parser.parse_args(argv)
+    values = dict(V_OUT_NOM=args.vout, P_OUT_MAX=args.pout, V_IN_MIN=args.vin[0], V_IN_MAX=args.vin[1],
+                  FREQ_NOM=args.freq, V_OUT_RIPPLE=args.ripple, PM_TARGET=args.pm, CTR=args.ctr, F_OPTO=args.opto_bw)
+    values.update(args.fix)
+    try:
+        designer = Designer(DesignInputs(**values))
+    except ValueError as error:
+        print(f"Cannot design this converter: {error}", file=sys.stderr)
+        return 1
     designer.pretty()
-    #designer.plot_mpf()
-    designer.stability_check()
+    if args.plot:
+        designer.plot()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
