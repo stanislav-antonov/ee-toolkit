@@ -1,6 +1,7 @@
 # https://www.ti.com/lit/an/slva305c/slva305c.pdf?ts=1777622956261
 
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 
@@ -97,6 +98,7 @@ class DesignInputs:
     CTR_2mA: float = 0.85  # from datasheet, at 2mA LED current
     V_LED_OPTO: float = 1.1
     I_LED_OPTO: float = 2e-3
+    F_OPTO: Optional[float] = None  # bandwidth from datasheet at a load near R_CTL, None leaves it out
 
     # ---- Opto-Isolator LED Bias Current ----
     R_OB: float = 560
@@ -118,7 +120,7 @@ class DesignInputs:
     C_CTL: float = 15e-9
 
     # ---- Inner loop control zero resistor ----
-    R_ZCTL: float = 348  # raised from R_CTL / 10 for phase margin
+    R_ZCTL: float = 750  # raised from R_CTL / 10, see examples/poe_loop_tolerance.py
 
 
 class Designer:
@@ -280,7 +282,7 @@ class Designer:
             return f"{v:.3g} {unit}"
     
     def C_ctl(self, w, gmo_target=0.75):
-        x = (self.R_CTL / self.R_OB) * (self.CTR_2mA / self.K_CTL) * (abs(self.mpf(w)) / gmo_target)
+        x = (self.R_CTL / self.R_OB) * (self.CTR_2mA / self.K_CTL) * (abs(self.mpf(w) * self.opto_pole(w)) / gmo_target)
         
         if x <= 1:
             raise ValueError(
@@ -314,14 +316,22 @@ class Designer:
     def mpf(self, w):
         return self.I_mps(w) * self.Z_out(w)
 
+    # =========================
+    # Opto-isolator bandwidth
+    # =========================
+    def opto_pole(self, w):
+        if self.F_OPTO is None:
+            return 1
+        return 1 / (1 + self.j * w / (2 * np.pi * self.F_OPTO))
+
     def opto_simplified(self, w):
-        return (self.R_CTL / self.R_OB) * self.CTR_2mA * (1 / (1 + self.j * w * self.C_CTL * self.R_CTL)) * (1 / self.K_CTL)
+        return (self.R_CTL / self.R_OB) * self.CTR_2mA * (1 / (1 + self.j * w * self.C_CTL * self.R_CTL)) * (1 / self.K_CTL) * self.opto_pole(w)
 
     def gmo_simplified(self, w):
         return -self.mpf(w) * self.opto_simplified(w)
     
     def opto(self, w):
-        return (self.R_CTL / self.R_OB) * self.CTR_2mA * ((1 + self.j * w * self.R_ZCTL * self.C_CTL) / (1 + self.j * w * self.C_CTL * (self.R_CTL + self.R_ZCTL))) * (1 / self.K_CTL)
+        return (self.R_CTL / self.R_OB) * self.CTR_2mA * ((1 + self.j * w * self.R_ZCTL * self.C_CTL) / (1 + self.j * w * self.C_CTL * (self.R_CTL + self.R_ZCTL))) * (1 / self.K_CTL) * self.opto_pole(w)
     
     def gmo(self, w):
         return -self.mpf(w) * self.opto(w)
@@ -434,6 +444,9 @@ class Designer:
         
         print(f"R_ZCTL(est.)    : {self.fmt(self.R_ZCTL_E, 'Ω')}")
         print(f"R_ZCTL          : {self.fmt(self.R_ZCTL, 'Ω')}")
+
+        f_opto = self.fmt(self.F_OPTO, 'Hz') if self.F_OPTO else "not modelled, real phase margin is lower"
+        print(f"F_OPTO          : {f_opto}")
 
         print("\n---- Loop compensation ----")
         print(f"F0              : {self.fmt(self.F0, 'Hz')}")

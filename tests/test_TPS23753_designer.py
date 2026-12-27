@@ -89,6 +89,34 @@ class TestTiExample(unittest.TestCase):
         self.assertAlmostEqual(np.angle(loop[crossover], deg=True), 50, delta=5)
 
 
+class TestOptoBandwidth(unittest.TestCase):
+    def phase_margin(self, **inputs):
+        d = Designer(DesignInputs(**inputs))
+        return d, np.angle(d.fb(d.w0), deg=True)
+
+    def test_pole_gain_and_phase(self):
+        d = Designer(DesignInputs(F_OPTO=50e3))
+        pole = d.opto_pole(2 * np.pi * 50e3)
+        self.assertAlmostEqual(abs(pole), 0.5 ** 0.5)
+        self.assertAlmostEqual(np.angle(pole, deg=True), -45)
+
+    def test_finite_bandwidth_lowers_phase_margin(self):
+        d, ideal = self.phase_margin()
+        _, fast = self.phase_margin(F_OPTO=1e9)
+        _, slow = self.phase_margin(F_OPTO=50e3)
+        self.assertAlmostEqual(fast, ideal, places=2)
+        self.assertAlmostEqual(ideal - slow, np.degrees(np.arctan(d.F0 / 50e3)), delta=0.5)
+
+    def test_crossover_gain_is_recalculated(self):
+        d, _ = self.phase_margin(F_OPTO=50e3)
+        self.assertAlmostEqual(abs(d.fb(d.w0)), 1, delta=0.02)
+
+    def test_c_ctl_estimate_reaches_the_target_gain(self):
+        d = Designer(DesignInputs(F_OPTO=20e3))
+        d.C_CTL = d.C_CTL_E
+        self.assertAlmostEqual(abs(d.gmo_simplified(d.w0)), d.G_MO_TARGET, places=6)
+
+
 class TestLimits(unittest.TestCase):
     def test_default_design(self):
         d = Designer()
