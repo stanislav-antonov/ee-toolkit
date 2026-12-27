@@ -1,47 +1,136 @@
 # https://www.ti.com/lit/an/slva305c/slva305c.pdf?ts=1777622956261
 
+from dataclasses import dataclass
+
 import numpy as np
-import matplotlib.pyplot as plt
+
+
+@dataclass
+class DesignInputs:
+    """Requirements, assumptions and selected parts. Defaults: 3.3 V / 3 W design."""
+    # ---- Output ----
+    V_OUT_NOM: float = 3.3
+    V_OUT_MIN: float = 3.15
+    V_OUT_RIPPLE: float = 0.05  # 50mV ripple
+    P_OUT_MAX: float = 3.0
+    P_OUT_MIN: float = 0
+    I_OUT_MAX: float = 0.91
+    I_OUT_MIN: float = 0
+
+    # ---- Input ----
+    V_PSE_MAX: float = 57
+    V_PSE_MIN: float = 44
+    I_PSE_MAX: float = 0.35
+    I_PSE_MIN: float = 0
+    V_ADP_NOM: float = 24
+    V_ADP_MIN: float = 21.6
+
+    # ---- Switching frequency ----
+    FREQ_NOM: float = 250e3
+
+    # ---- Efficiency target ----
+    N_FB: float = 0.78
+
+    # ---- Duty cycle ----
+    D_MAX_DESIGN: float = 0.6
+
+    # ---- Frequency setting resistor ----
+    R_FRS: float = 60.4e3
+
+    # ---- Blanking interval setting resistor ----
+    BI: float = 2  # 2% 
+    R_BLNK: float = 80.6e3
+
+    # ---- Minimum converter input voltage ----
+    V_ADP_DROP: float = 0.7
+
+    # ---- Primary voltage drops ----
+    R_DS_ON: float = 0.5
+    R_CS_EST: float = 1.2  # initial guess, before the part is selected
+
+    # ---- Secondary and bias voltage drops ----
+    V_DROP_SECONDARY: float = 0.4
+    V_DVC: float = 0.5
+    I_VC: float = 0.005
+    R_VC: float = 50
+    V_BIAS_NOM: float = 12
+
+    # ---- Select the transformer ----
+    L_P: float = 310e-6  # Primary inductance
+    N_PS: float = 1 / 0.19  # Turns ratio primary to secondary
+    N_PB: float = 1 / 0.7  # Turns ratio primary to bias
+    L_LKG: float = 4.75e-6  # Leakage inductance
+
+    # ---- Current sense resistor ----
+    V_CS_LIM_MIN: float = 0.5  # datasheet VCSMAX minimum
+    R_CS: float = 1.0
+
+    # ---- Snubber ----
+    C_WDG: float = 200e-12
+    V_SPIKE_NEW: float = 25
+    C_SN: float = 4.7e-9  # selected snubber capacitance
+
+    # ---- Input filter ----
+    V_IN_RIPPLE: float = 1
+    C_IN2: float = 1e-6
+    ESR_C_IN2: float = 10e-3
+    C_IN1: float = 22e-6
+    ESR_C_IN1: float = 1.3
+    DELTA_I_C_IN1: float = 0.13
+
+    # ---- Output filter ----
+    C_OUT2: float = 2 * 47e-6
+    C_OUT2_ESR: float = 2e-3
+    C_OUT1: float = 47e-6
+    C_OUT1_ESR: float = 1.25
+
+    # ---- Shunt regulator ----
+    V_REF: float = 1.24
+
+    # ---- Output voltage setpoint resistors ----
+    F_IZ: float = 1e3
+    C_IZ_E: float = 4.7e-9
+    R_FBU: float = 41.2e3
+    R_FBL: float = 24.3e3
+
+    # ---- Opto-Isolator ----
+    CTR_2mA: float = 0.85  # from datasheet, at 2mA LED current
+    V_LED_OPTO: float = 1.1
+    I_LED_OPTO: float = 2e-3
+
+    # ---- Opto-Isolator LED Bias Current ----
+    R_OB: float = 560
+
+    # ---- Opto-Isolator transistor bias current ----
+    V_ZDC_MAX: float = 1.7
+    V_CS_MAX: float = 0.55
+    V_B: float = 5
+    R_CTL: float = 1.82e3
+
+    # ---- Crossover frequency ----
+    F0: float = 5.5e3
+
+    # ---- Overall transfer function ----
+    K_CTL: float = 2
+
+    # ---- Compensate opto-isolator or inner loop ----
+    G_MO_TARGET: float = 0.75  # initial estimate at F0
+    C_CTL: float = 15e-9
+
+    # ---- Inner loop control zero resistor ----
+    R_ZCTL: float = 348  # raised from R_CTL / 10 for phase margin
+
 
 class Designer:
-    def __init__(self):
-        # ---- Output ----
-        self.V_OUT_NOM = 3.3
-        self.V_OUT_MIN = 3.15
-        self.V_OUT_RIPPLE = 0.05 # 50mV ripple
-        self.P_OUT_MAX = 3.0
-        self.P_OUT_MIN = 0
-        self.I_OUT_MAX = 0.91
-        self.I_OUT_MIN = 0
-
-        # ---- Input ----
-        self.V_PSE_MAX = 57
-        self.V_PSE_MIN = 44
-        self.I_PSE_MAX = 0.35
-        self.I_PSE_MIN = 0
-        self.V_ADP_NOM = 24
-        self.V_ADP_MIN = 21.6
-
-        # ---- Switching frequency ----
-        self.FREQ_NOM = 250e3
-        
-        # ---- Efficiency target ----
-        self.N_FB = 0.78
-
-        # ---- Duty cycle ----
-        self.D_MAX_DESIGN = 0.6
-        
+    def __init__(self, inputs=None):
+        vars(self).update(vars(inputs or DesignInputs()))
 
         # ---- Frequency setting resistor ----
         self.R_FRS_E = 15e9 / self.FREQ_NOM # datasheet: R(kΩ) = 15000 / f(kHz)
-        self.R_FRS = 60.4e3
 
         # ---- Blanking interval setting resistor ----
-        self.BI = 2 # 2% 
         self.T_BLNK = (self.BI / 100) / self.FREQ_NOM
         self.R_BLNK_E = self.T_BLNK * 1e12 # datasheet: R(kΩ) = t(ns)
-        self.R_BLNK = 80.6e3
-
 
         self.j = 1j
 
@@ -49,27 +138,18 @@ class Designer:
         self.I_ADP_MAX = self.P_OUT_MAX / (self.V_ADP_MIN * self.N_FB)
 
         # ---- Minimum converter input voltage ----
-        self.V_FLYBACK_MIN = self.V_ADP_MIN - 0.7
+        self.V_FLYBACK_MIN = self.V_ADP_MIN - self.V_ADP_DROP
 
         #
         # ==== Flyback transformer ====
         #
-        
+
         # ---- Primary voltage drops ----
-        self.R_DS_ON = 0.5
-        self.R_CS = 1.2
-        self.V_DROP_PRIMARY = 2 * self.I_ADP_MAX * (self.R_DS_ON + self.R_CS) 
+        self.V_DROP_PRIMARY = 2 * self.I_ADP_MAX * (self.R_DS_ON + self.R_CS_EST)
 
         # ---- Secondary and bias voltage drops ----
         self.I_SECONDARY = (self.V_FLYBACK_MIN / self.V_OUT_MIN) * 2 * self.I_ADP_MAX
-        self.V_DROP_SECONDARY = 0.4
-        
-        self.V_DVC = 0.5
-        self.I_VC = 0.005
-        self.R_VC = 50
         self.V_DROP_BIAS = self.V_DVC + self.I_VC * self.R_VC
-
-        self.V_BIAS_NOM = 12
 
         # ---- Required transformer turns ratios ----
         self.N_P_S = (self.D_MAX_DESIGN / (1 - self.D_MAX_DESIGN)) * ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) / (self.V_OUT_NOM + self.V_DROP_SECONDARY))
@@ -80,12 +160,6 @@ class Designer:
 
         # ---- Primary inductance  ----
         self.L_PRIM = (self.D_MAX_DESIGN / self.FREQ_NOM) * ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) / (0.5 * self.I_PEAK))
-
-        # ---- Select the transformer
-        self.L_P = 310e-6    # Primary inductance
-        self.N_PS = 1 / 0.19 # Turns ratio primary to secondary
-        self.N_PB = 1 / 0.7  # Turns ratio primary to bias
-        self.L_LKG = 4.75e-6 # Leakage inductance
 
         # ---- Actual duty cycle at vlotage using selected transformer ----
         self.D_MAX_ACTUAL = ((self.V_OUT_NOM + self.V_DROP_SECONDARY) * self.N_PS) / ((self.V_FLYBACK_MIN - self.V_DROP_PRIMARY) + ((self.V_OUT_NOM + self.V_DROP_SECONDARY) * self.N_PS))
@@ -101,29 +175,17 @@ class Designer:
         #
 
         # ---- Current sense resistor ----
-        self.V_CS_LIM_MIN = 0.5 # datasheet VCSMAX minimum
         self.R_CS_MAX = self.V_CS_LIM_MIN / self.I_PRIMARY_PEAK
-        self.R_CS = 1.0
 
         # ---- Snubber ----
-        self.C_WDG = 200e-12 
-        self.V_SPIKE = self.I_PRIMARY_PEAK * np.sqrt(self.L_LKG / self.C_WDG) 
-        self.V_SPIKE_NEW  = 25
+        self.V_SPIKE = self.I_PRIMARY_PEAK * np.sqrt(self.L_LKG / self.C_WDG)
         self.C_SN_MIN = ((self.V_SPIKE / self.V_SPIKE_NEW)**2) * self.C_WDG # snubber capacitance
-        self.C_SN = 4.7e-9 # selected snubber capacitance
         self.R_SN = 200 / (self.FREQ_NOM * self.C_SN)                   # snubber resistor
 
         # ---- Input filter ----
-        self.V_IN_RIPPLE = 1
         self.C_IN_MIN = ((self.I_PRI_STEP - self.I_DCFB_MAX) * self.D_MAX_ACTUAL) / (self.FREQ_NOM * self.V_IN_RIPPLE)
-        self.C_IN2 = 1e-6
-        self.ESR_C_IN2 = 10e-3
 
         self.DELTA_V_C_IN2 = (((self.I_PRI_STEP - self.I_DCFB_MAX) * self.D_MAX_ACTUAL) / (self.FREQ_NOM * self.C_IN2)) + (self.I_PRI_STEP * self.ESR_C_IN2)
-
-        self.C_IN1 = 22e-6
-        self.ESR_C_IN1 = 1.3
-        self.DELTA_I_C_IN1 = 0.13
 
         self.DELTA_V_C_IN1 = self.DELTA_I_C_IN1 * self.ESR_C_IN1
 
@@ -136,53 +198,32 @@ class Designer:
 
         # ---- Output filter ----
         self.C_OUT_MIN = ((self.I_SEC_STEP - self.I_OUT_MAX) * (1 - self.D_MAX_ACTUAL)) / (self.FREQ_NOM * self.V_OUT_RIPPLE)
-        self.C_OUT2 = 2 * 47e-6
-        self.C_OUT2_ESR = 2e-3
         self.DELTA_V_C_OUT2 = (((self.I_SEC_STEP - self.I_OUT_MAX) * (1 - self.D_MAX_ACTUAL)) / (self.FREQ_NOM * self.C_OUT2)) + (self.I_SEC_STEP - self.I_OUT_MAX) * self.C_OUT2_ESR
-        self.C_OUT1 = 47e-6
-        self.C_OUT1_ESR = 1.25
 
         #
         # ==== Feedback loop ====
         #
 
-        # ---- Shunt regulator ----
-        self.V_REF = 1.24
-
         # ---- Output voltage setpoint resistors ----
         # Choose RFBU based on expected integrator midband gain and zero location. Estimate the integrator zero
         # location to be approximately 1 kHz, integrator zero capacitors are from 1 nF–10 nF, and low integrator
         # gain.
-        self.F_IZ = 1e3
-        self.C_IZ_E = 4.7e-9
         self.R_IZ_E = 1 / (2 * np.pi * self.F_IZ * self.C_IZ_E)
-        
+
         self.R_FBU_E = self.R_IZ_E
-        self.R_FBU = 41.2e3
 
         self.R_FBL_E = (self.V_REF * self.R_FBU) / (self.V_OUT_NOM - self.V_REF)
-        self.R_FBL = 24.3e3
-
-        # ---- Opto-Isolator ----
-        self.CTR_2mA = 0.85 # from datasheet, at 2mA LED current
-        self.V_LED_OPTO = 1.1
-        self.I_LED_OPTO = 2e-3
 
         # ---- Opto-Isolator LED Bias Current ----
-        self.V_LED_OPTO_K = self.V_LED_OPTO + 0.15
+        self.V_LED_OPTO_K = self.V_REF + 0.15
         self.R_OB_E = (self.V_OUT_NOM - self.V_LED_OPTO - self.V_LED_OPTO_K) / self.I_LED_OPTO
-        self.R_OB = 560
 
         # ---- Opto-Isolator transistor bias current ----
-        self.V_ZDC_MAX = 1.7
-        self.V_CS_MAX = 0.55
-        self.V_B = 5
         self.V_CTL_MAX = self.V_ZDC_MAX + 2 * self.V_CS_MAX
         self.V_CTL_MOM = (self.V_ZDC_MAX + self.V_CTL_MAX) / 2
-        
+
         self.R_CTL_E = (self.V_B - self.V_ZDC_MAX) / (self.I_LED_OPTO * self.CTR_2mA)
-        self.R_CTL = 1.82e3
-        
+
         #
         # ==== Frequency characteristics ====
         #
@@ -197,20 +238,15 @@ class Designer:
         #
 
         # ---- Crossover frequency ----
-        self.F0 = 5.5e3
         self.w0 = 2 * np.pi * self.F0
 
-        # ---- Overall transfer function ----
-        self.K_CTL = 2
-
         # ---- Compensate opto-isolator or inner loop ----
-        self.G_MO = 0.75 # initial estimate at F0
-        self.C_CTL_E = self.C_ctl(self.w0, self.G_MO)
-        self.C_CTL = 15e-9
+        self.C_CTL_E = self.C_ctl(self.w0, self.G_MO_TARGET)
+        if self.C_CTL > 47e-9:
+            raise ValueError(f"Selected C_CTL {self.fmt(self.C_CTL, 'F')} is above the 47 nF limit")
 
         # ---- Inner loop control zero resistor ----
         self.R_ZCTL_E = self.R_CTL / 10
-        self.R_ZCTL = 348 # raised from R_CTL / 10 for phase margin
 
         # ----- Outer loop compensation ----
         self.compensate()
@@ -251,12 +287,7 @@ class Designer:
                 f"C_CTL not needed: G_MO at F0 is already below target (x = {x:.2f})"
             )
 
-        value = np.sqrt(x**2 - 1) / (w * self.R_CTL)
-        
-        if value > 47e-9:
-            raise ValueError(f"Rctl capacitor value {self.fmt(value, 'F')} is too high")
-        
-        return value
+        return np.sqrt(x**2 - 1) / (w * self.R_CTL)
 
     # =========================
     # MPS current
@@ -414,6 +445,8 @@ class Designer:
         print(f"C_IP            : {self.fmt(self.C_IP, 'F')}")
 
     def plot_mpf(self, fmin=1e3, fmax=1e6, points=1000):
+        import matplotlib.pyplot as plt
+
         freqs = np.logspace(np.log10(fmin), np.log10(fmax), points)
         w = 2 * np.pi * freqs
 
@@ -438,7 +471,13 @@ class Designer:
         plt.suptitle("Modulator Power Stage (MPF) Bode Plot")
         plt.show()
 
-designer = Designer()
-designer.pretty()
-#designer.plot_mpf()
-designer.stability_check()
+
+def main():
+    designer = Designer()
+    designer.pretty()
+    #designer.plot_mpf()
+    designer.stability_check()
+
+
+if __name__ == "__main__":
+    main()
