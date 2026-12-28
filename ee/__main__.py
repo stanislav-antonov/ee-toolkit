@@ -2,7 +2,7 @@
 import argparse
 import sys
 
-from . import divider, eseries, rc
+from . import bom, divider, eseries, rc
 from .units import fmt, parse
 
 
@@ -50,6 +50,13 @@ def cmd_lc(args):
           f"f  : {fmt(s.f, 'Hz', 4)}\nZ0 : {fmt(s.z0, 'Ω', 4)}")
 
 
+def cmd_bom_check(args):
+    items = bom.load(args.schematic)
+    problems = bom.check(items)
+    print(bom.report(items, problems))
+    return int(any(p.level == bom.ERROR for p in problems))
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="ee", description="General electronics tools")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -86,17 +93,22 @@ def build_parser():
     for name in ("--l", "--c", "--f"):
         p.add_argument(name, type=value)
     p.set_defaults(run=cmd_lc)
+
+    p = commands.add_parser("bom", help="check the parts of a KiCad schematic")
+    actions = p.add_subparsers(dest="action", required=True)
+    p = actions.add_parser("check", help="is every part ready to order?")
+    p.add_argument("schematic", help="the top-level .kicad_sch file")
+    p.set_defaults(run=cmd_bom_check)
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
-        args.run(args)
-    except ValueError as error:
+        return args.run(args) or 0
+    except (ValueError, OSError) as error:
         print(f"ee {args.command}: {error}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
